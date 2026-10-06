@@ -55,13 +55,14 @@ export function openSqliteReadOnly() {
  * @returns {object|null} record
  */
 export function extractUsageRecord(eventJson) {
+  if (!eventJson) return null;
   let obj;
   try {
     obj = JSON.parse(eventJson);
   } catch {
     return null;
   }
-  if (obj.type !== 'message') return null;
+  if (!obj || typeof obj !== 'object' || obj.type !== 'message') return null;
 
   const msg = obj.message;
   if (!msg || !msg.usage) return null;
@@ -177,15 +178,37 @@ export function scanSqliteManifest() {
 }
 
 /**
+ * 缓存 PRAGMA table_info(transcript_events) 列名，兼容旧 schema (未包含 event_zstd) 的测试 fixture。
+ * @type {WeakMap<DatabaseSync, boolean>}
+ */
+const hasEventZstdMap = new WeakMap();
+
+function checkHasEventZstd(db) {
+  let cached = hasEventZstdMap.get(db);
+  if (cached !== undefined) return cached;
+  try {
+    const cols = db.prepare('PRAGMA table_info(transcript_events)').all();
+    cached = cols.some((c) => c.name === 'event_zstd');
+  } catch {
+    cached = false;
+  }
+  hasEventZstdMap.set(db, cached);
+  return cached;
+}
+
+/**
  * 构建单个活跃会话的贡献（全量解析该会话事件）。
  * @param {DatabaseSync} db
  * @param {string} sessionId
  * @returns {object} contribution
  */
 function buildActiveContribution(db, sessionId) {
-  const rows = db.prepare(
-    'SELECT event_json FROM transcript_events WHERE session_id = ? ORDER BY seq'
-  ).all(sessionId);
+  const hasZstd = checkHasEventZstd(db);
+  const sql = hasZstd
+    ? 'SELECT event_json, event_zstd FROM transcript_events WHERE session_id = ? ORDER BY seq'
+    : 'SELECT event_json FROM transcript_events WHERE session_id = ? ORDER BY seq';
+
+  const rows = db.prepare(sql).all(sessionId);
 
   const windowRow = db.prepare(
     'SELECT status FROM session_windows WHERE session_id = ?'
@@ -193,7 +216,15 @@ function buildActiveContribution(db, sessionId) {
 
   const records = [];
   for (const row of rows) {
-    const rec = extractUsageRecord(row.event_json);
+    let jsonStr = row.event_json;
+    if (jsonStr === null && hasZstd && row.event_zstd) {
+      try {
+        jsonStr = zstdDecompressSync(Buffer.from(row.event_zstd)).toString('utf-8');
+      } catch {
+        jsonStr = null;
+      }
+    }
+    const rec = extractUsageRecord(jsonStr);
     if (rec) records.push(rec);
   }
 
