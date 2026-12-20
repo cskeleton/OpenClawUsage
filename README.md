@@ -482,21 +482,7 @@ npm run mcp
 
 ## 📜 开源协议
 
-```
-            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
-                    Version 2, December 2004
-
- Copyright (C) 2004 Sam Hocevar <sam@hocevar.net>
-
- Everyone is permitted to copy and distribute verbatim or modified
- copies of this license document, and changing it is allowed as long
- as the name is changed.
-
-            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
-   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
-
-  0. You just DO WHAT THE FUCK YOU WANT TO.
-```
+自协议变更提交起采用 [MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`）；此前版本仍适用 WTFPL。
 
 ## 📝 备注
 本工具通过只读访问 `$OPENCLAW_CONFIG_DIR/agents/main/agent/openclaw-agent.sqlite` 实现统计，不侵入 OpenClaw 核心代码，安全可靠。
