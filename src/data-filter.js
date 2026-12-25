@@ -30,6 +30,21 @@ function emptySummary() {
  * A configured source without a snapshot gets a valid empty aggregate instead
  * of accidentally retaining the previous source's data.
  */
+function emptyAggregate(extra = {}) {
+  return {
+    summary: emptySummary(),
+    byProvider: dynamicMap(),
+    byModel: dynamicMap(),
+    byDate: dynamicMap(),
+    byDateProvider: dynamicMap(),
+    byDateModel: dynamicMap(),
+    byHourModel: dynamicMap(),
+    sessions: [],
+    generatedAt: null,
+    ...extra,
+  };
+}
+
 export function selectSourceData(fullData, sourceId = 'all') {
   if (!fullData || !sourceId || sourceId === 'all') return fullData;
   const statsBySource = fullData.statsBySource || {};
@@ -37,17 +52,46 @@ export function selectSourceData(fullData, sourceId = 'all') {
     return statsBySource[sourceId];
   }
   const source = (fullData.sources || []).find((item) => item.id === sourceId);
-  return {
-    summary: emptySummary(),
-    byDate: dynamicMap(),
-    byDateProvider: dynamicMap(),
-    byDateModel: dynamicMap(),
-    byHourModel: dynamicMap(),
-    sessions: [],
-    generatedAt: null,
+  return emptyAggregate({
     sourceId,
     sourceLabel: source?.label || sourceId,
-  };
+  });
+}
+
+/**
+ * Select the pre-merged aggregate for a `(source, agent)` slice.
+ * Disjoint `statsBySourceAgent[source][agent]` avoids any double counting
+ * and keeps hourly/daily cross-tables exact.
+ */
+export function selectSliceData(fullData, { source = 'all', agent = 'all' } = {}) {
+  const s = source || 'all';
+  const a = agent || 'all';
+  if (!fullData || (s === 'all' && a === 'all')) return fullData;
+  if (a === 'all') return selectSourceData(fullData, s);
+  if (s === 'all') {
+    const statsByAgent = fullData.statsByAgent || {};
+    if (Object.hasOwn(statsByAgent, a) && statsByAgent[a]) {
+      return statsByAgent[a];
+    }
+    return emptyAggregate({ agentId: a });
+  }
+  const bySource = fullData.statsBySourceAgent || {};
+  const sourceMap = Object.hasOwn(bySource, s) ? bySource[s] : null;
+  if (sourceMap && Object.hasOwn(sourceMap, a) && sourceMap[a]) {
+    return sourceMap[a];
+  }
+  return emptyAggregate({ sourceId: s, agentId: a });
+}
+
+export function agentOptions(fullData) {
+  return [
+    { id: 'all', label: 'All agents', status: 'all' },
+    ...(fullData?.agents || []).map((agent) => ({
+      id: agent.id,
+      label: agent.label || agent.id,
+      status: agent.status || 'fresh',
+    })),
+  ];
 }
 
 /**
@@ -299,12 +343,13 @@ export function filterData(fullData, filter = {}) {
     provider = null,
     model = null,
     source = filter.source ?? filter.sourceId ?? 'all',
+    agent = filter.agent ?? filter.agentId ?? 'all',
   } = filter;
-  const sourceData = selectSourceData(fullData, source);
+  const sourceData = selectSliceData(fullData, { source, agent });
   const matches = buildKeyMatcher({ provider, model });
 
   if (!from && !to && !matches) {
-    const base = source === 'all' ? fullData : sourceData;
+    const base = source === 'all' && agent === 'all' ? fullData : sourceData;
     // 无小时表（旧快照）时保持原有对象身份契约
     if (!base.byHourModel) return base;
     return { ...base, byHour: sliceHourTable(base.byHourModel) };

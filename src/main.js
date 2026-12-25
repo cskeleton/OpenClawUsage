@@ -7,7 +7,9 @@ import {
   providerOfKey,
   modelOfKey,
   selectSourceData,
+  selectSliceData,
   sourceOptions,
+  agentOptions,
 } from './data-filter.js';
 
 // ---- Utility functions ----
@@ -183,13 +185,30 @@ let filterProvider = '';
 /** 完整的 `provider/model` 键 */
 let filterModel = '';
 let filterSource = 'all';
+let filterAgent = 'all';
 let timelineMetric = 'tokens';
+
+function hasMultipleAgents() {
+  return Array.isArray(fullData?.agents) && fullData.agents.length >= 2;
+}
+
+function getAgentLabel(agentId) {
+  if (!agentId) return '—';
+  const entry = (fullData?.agents || []).find((a) => a.id === agentId);
+  return entry?.label || agentId;
+}
+
+function agentStatusLabel(status) {
+  if (status === 'disabled') return t('dashboard.agentDisabled');
+  if (status === 'error') return t('dashboard.agentError');
+  return sourceStatusLabel(status);
+}
 
 /** 当前时间区间内出现过的 `provider/model` 键 */
 function getRangeModelKeys(from, to) {
   if (!fullData) return [];
-  const sourceData = selectSourceData(fullData, filterSource);
-  return Object.keys(collapseCrossTable(sourceData?.byDateModel || {}, from, to)).sort();
+  const sliceData = selectSliceData(fullData, { source: filterSource, agent: filterAgent });
+  return Object.keys(collapseCrossTable(sliceData?.byDateModel || {}, from, to)).sort();
 }
 
 function sourceStatusLabel(status) {
@@ -237,6 +256,28 @@ function renderSourceStatus() {
   }).join('');
 }
 
+function populateAgentOptions() {
+  const wrap = document.getElementById('agent-filter-wrap');
+  const select = document.getElementById('agent-filter');
+  if (!wrap || !select || !fullData) return;
+  const visible = hasMultipleAgents();
+  wrap.hidden = !visible;
+  if (!visible) {
+    filterAgent = 'all';
+    select.value = 'all';
+    return;
+  }
+  const options = agentOptions(fullData);
+  select.innerHTML = options.map((option) => {
+    const label = option.id === 'all'
+      ? t('dashboard.allAgents')
+      : `${option.label}${option.status === 'fresh' ? '' : ` · ${agentStatusLabel(option.status)}`}`;
+    return `<option value="${escapeAttr(option.id)}">${escapeHtml(label)}</option>`;
+  }).join('');
+  select.value = options.some((option) => option.id === filterAgent) ? filterAgent : 'all';
+  if (select.value !== filterAgent) filterAgent = 'all';
+}
+
 function renderSourceOverview(filter) {
   const container = document.getElementById('source-overview');
   const rowsContainer = document.getElementById('source-overview-rows');
@@ -259,6 +300,7 @@ function renderSourceOverview(filter) {
       provider: filter.provider,
       model: filter.model,
       source: source.id,
+      agent: filter.agent,
     });
     const summary = filtered.summary || {};
     return {
@@ -283,6 +325,79 @@ function renderSourceOverview(filter) {
         <span class="source-overview-name">
           <strong>${escapeHtml(label)}</strong>
           <span class="source-overview-status" role="status">${escapeHtml(sourceStatusLabel(status))}</span>
+        </span>
+        <span class="source-overview-metric">
+          <span class="source-overview-value source-overview-tokens">${escapeHtml(formatNumber(summary.totalTokens))}</span>
+          <span class="source-overview-label">${escapeHtml(t('dashboard.sourceOverviewTokens'))}</span>
+        </span>
+        <span class="source-overview-metric source-overview-share-metric">
+          <span class="source-overview-value source-overview-share">${escapeHtml(share)}</span>
+          <span class="source-overview-label">${escapeHtml(t('dashboard.sourceOverviewShare'))}</span>
+          <span class="source-overview-share-bar" aria-hidden="true"><span style="width:${shareWidth}%"></span></span>
+        </span>
+        <span class="source-overview-metric">
+          <span class="source-overview-value source-overview-cost">${escapeHtml(formatCost(summary.totalCost))}</span>
+          <span class="source-overview-label">${escapeHtml(t('dashboard.sourceOverviewCost'))}</span>
+        </span>
+        <span class="source-overview-metric">
+          <span class="source-overview-value source-overview-requests">${escapeHtml(summary.totalRequests.toLocaleString())}</span>
+          <span class="source-overview-label">${escapeHtml(t('dashboard.sourceOverviewRequests'))}</span>
+        </span>
+        <span class="source-overview-metric">
+          <span class="source-overview-value source-overview-sessions">${escapeHtml(summary.totalSessions.toLocaleString())}</span>
+          <span class="source-overview-label">${escapeHtml(t('dashboard.sourceOverviewSessions'))}</span>
+        </span>
+      </button>
+    `;
+  }).join('');
+}
+
+function renderAgentOverview(filter) {
+  const container = document.getElementById('agent-overview');
+  const rowsContainer = document.getElementById('agent-overview-rows');
+  if (!container || !rowsContainer || !fullData) return;
+
+  const agents = Array.isArray(fullData.agents) ? fullData.agents : [];
+  const visible = filterAgent === 'all' && agents.length >= 2;
+  container.hidden = !visible;
+  if (!visible) {
+    rowsContainer.innerHTML = '';
+    return;
+  }
+
+  const rows = agents.map((agent) => {
+    const filtered = filterData(fullData, {
+      from: filter.from,
+      to: filter.to,
+      provider: filter.provider,
+      model: filter.model,
+      source: filter.source,
+      agent: agent.id,
+    });
+    const summary = filtered.summary || {};
+    return {
+      agent,
+      summary: {
+        totalTokens: Number(summary.totalTokens) || 0,
+        totalCost: Number(summary.totalCost) || 0,
+        totalRequests: Number(summary.totalRequests) || 0,
+        totalSessions: Number(summary.totalSessions) || 0,
+      },
+    };
+  });
+  const totalTokens = rows.reduce((sum, row) => sum + row.summary.totalTokens, 0);
+
+  rowsContainer.innerHTML = rows.map(({ agent, summary }) => {
+    const status = ['stale', 'missing', 'error', 'disabled'].includes(agent.status) ? agent.status : 'fresh';
+    const cssStatus = status === 'fresh' ? 'fresh' : (status === 'missing' || status === 'disabled' ? 'missing' : 'stale');
+    const label = agent.label || agent.id;
+    const share = formatPercent(summary.totalTokens, totalTokens);
+    const shareWidth = totalTokens > 0 ? (summary.totalTokens / totalTokens) * 100 : 0;
+    return `
+      <button type="button" class="source-overview-row source-overview-status-${cssStatus}" data-agent-overview-id="${escapeAttr(agent.id)}" aria-label="${escapeAttr(t('dashboard.agentOverviewSelect', { label }))}">
+        <span class="source-overview-name">
+          <strong>${escapeHtml(label)}</strong>
+          <span class="source-overview-status" role="status">${escapeHtml(agentStatusLabel(status))}</span>
         </span>
         <span class="source-overview-metric">
           <span class="source-overview-value source-overview-tokens">${escapeHtml(formatNumber(summary.totalTokens))}</span>
@@ -343,7 +458,7 @@ function populateDimensionOptions(from, to) {
   ].join('');
   modelSelect.value = filterModel;
 
-  document.getElementById('clear-dimension-filter').hidden = filterSource === 'all' && !filterProvider && !filterModel;
+  document.getElementById('clear-dimension-filter').hidden = filterSource === 'all' && filterAgent === 'all' && !filterProvider && !filterModel;
 }
 
 /** 顶部筛选回显：当前 provider/model 在所选区间内的费用与 token 合计 */
@@ -372,6 +487,10 @@ let breakdownDimension = 'provider';
 let breakdownSort = 'totalCost';
 let breakdownAsc = false;
 let groupByCanonical = false;
+let breakdownPage = 1;
+let breakdownPageSize = 10;
+let breakdownSearch = '';
+let lastFilteredBreakdownData = null;
 
 /**
  * 把 byProvider / byModel 摊平为明细表行。
@@ -388,7 +507,7 @@ function buildBreakdownRows(filteredData) {
     : filteredData.byModel || {};
 
   const metaByModel = breakdownDimension === 'model'
-    ? selectSourceData(fullData, filterSource)?.byModel || {}
+    ? selectSliceData(fullData, { source: filterSource, agent: filterAgent })?.byModel || {}
     : {};
 
   let rows = Object.entries(source).map(([key, stats]) => ({
@@ -446,14 +565,25 @@ function groupModelsByCanonical(rows) {
 }
 
 function renderBreakdownTable(filteredData) {
+  lastFilteredBreakdownData = filteredData;
   const tbody = document.getElementById('breakdown-tbody');
   const tfoot = document.getElementById('breakdown-tfoot');
-  const rows = buildBreakdownRows(filteredData);
+  const allRows = buildBreakdownRows(filteredData);
   const grouped = breakdownDimension === 'model' && groupByCanonical;
 
   const groupWrap = document.getElementById('group-canonical-wrap');
   if (groupWrap) groupWrap.hidden = breakdownDimension !== 'model';
 
+  const q = breakdownSearch.trim().toLowerCase();
+  const rows = q
+    ? allRows.filter((r) =>
+        r.key.toLowerCase().includes(q) ||
+        (r.canonical || '').toLowerCase().includes(q) ||
+        (r.model || '').toLowerCase().includes(q)
+      )
+    : allRows;
+
+  // 合计与占比始终基于当前筛选+搜索后的全量行，避免只算当前页导致口径失真
   const totalCost = rows.reduce((sum, r) => sum + r.totalCost, 0);
 
   rows.sort((a, b) => {
@@ -473,6 +603,9 @@ function renderBreakdownTable(filteredData) {
 
   updateSortIndicators('#breakdown-table', 'data-breakdown-sort', breakdownSort, breakdownAsc);
 
+  const infoEl = document.getElementById('breakdown-pagination-info');
+  const buttonsEl = document.getElementById('breakdown-page-buttons');
+
   if (rows.length === 0) {
     tbody.innerHTML = `
       <tr>
@@ -482,12 +615,24 @@ function renderBreakdownTable(filteredData) {
       </tr>
     `;
     tfoot.innerHTML = '';
+    if (infoEl) infoEl.textContent = t('dashboard.noData');
+    if (buttonsEl) buttonsEl.innerHTML = '';
     return;
   }
 
+  const totalItems = rows.length;
+  const isAll = breakdownPageSize === 'all';
+  const effectiveSize = isAll ? totalItems : breakdownPageSize;
+  const totalPages = Math.max(1, Math.ceil(totalItems / effectiveSize));
+  if (breakdownPage > totalPages) breakdownPage = totalPages;
+  if (breakdownPage < 1) breakdownPage = 1;
+  const startIdx = isAll ? 0 : (breakdownPage - 1) * effectiveSize;
+  const endIdx = isAll ? totalItems : Math.min(startIdx + effectiveSize, totalItems);
+  const pageItems = rows.slice(startIdx, endIdx);
+
   const activeKey = breakdownDimension === 'provider' ? filterProvider : filterModel;
 
-  tbody.innerHTML = rows.map((r) => {
+  tbody.innerHTML = pageItems.map((r) => {
     // model 维度：行尾带来源徽标；canonical 与模型名不同则小字标注 canonical
     const badge = breakdownDimension === 'model' ? costSourceBadgeHtml(r.costSource) : '';
     const canonicalHint = !grouped && r.canonical && r.canonical !== r.model
@@ -537,6 +682,11 @@ function renderBreakdownTable(filteredData) {
       <td>${totals.requests.toLocaleString()}</td>
     </tr>
   `;
+
+  if (infoEl) {
+    infoEl.textContent = t('dashboard.paginationInfo', { start: startIdx + 1, end: endIdx, total: totalItems });
+  }
+  renderPaginationButtons(buttonsEl, breakdownPage, totalPages);
 }
 
 // ---- Render Sessions Table with Pagination ----
@@ -562,6 +712,8 @@ function getFilteredSessions(sessions) {
     filtered = filtered.filter((s) =>
       s.id.toLowerCase().includes(q) ||
       (s.sourceLabel || s.sourceId || '').toLowerCase().includes(q) ||
+      (s.agent ? getAgentLabel(s.agent) : '').toLowerCase().includes(q) ||
+      (s.agent || '').toLowerCase().includes(q) ||
       s.providers.join(',').toLowerCase().includes(q) ||
       s.models.join(',').toLowerCase().includes(q)
     );
@@ -632,6 +784,13 @@ function updateSortIndicators(tableSelector, attrName, activeField, asc) {
 
 function renderSessionsTable(sessions) {
   const tbody = document.getElementById('sessions-tbody');
+  const showAgentCol = hasMultipleAgents();
+  const agentTh = document.getElementById('sessions-col-agent');
+  const agentCol = document.getElementById('sessions-col-group-agent');
+  if (agentTh) agentTh.hidden = !showAgentCol;
+  if (agentCol) agentCol.hidden = !showAgentCol;
+  const colSpan = showAgentCol ? 12 : 11;
+
   const filtered = getFilteredSessions(sessions);
 
   const totalItems = filtered.length;
@@ -646,7 +805,7 @@ function renderSessionsTable(sessions) {
   if (totalItems === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="11" style="text-align: center; color: var(--text-secondary); padding: 40px;">
+        <td colspan="${colSpan}" style="text-align: center; color: var(--text-secondary); padding: 40px;">
           ${escapeHtml(t('dashboard.noSessionInFilter'))}
         </td>
       </tr>
@@ -655,10 +814,15 @@ function renderSessionsTable(sessions) {
     tbody.innerHTML = pageItems.map((s) => {
       const providersText = s.providers.join(', ');
       const modelsText = s.models.join(', ');
+      const agentId = s.agent || 'openclaw';
+      const agentCell = showAgentCol
+        ? `<td><span class="badge badge-muted agent-badge" title="${escapeAttr(agentId)}">${escapeHtml(getAgentLabel(agentId))}</span></td>`
+        : '';
       return `
       <tr>
         <td>${statusBadge(s.status)}</td>
         <td><span class="source-label" title="${escapeAttr(s.sourceId || '')}">${escapeHtml(s.sourceLabel || s.sourceId || '—')}</span></td>
+        ${agentCell}
         <td><button type="button" class="session-id session-id-copy" data-session-id="${escapeAttr(s.id)}" title="${escapeAttr(t('dashboard.copySessionIdHint'))}: ${escapeAttr(s.id)}">${escapeHtml(s.id.substring(0, 8))}…</button></td>
         <td title="${escapeAttr(providersText)}">${escapeHtml(providersText)}</td>
         <td><span class="cell-scroll" title="${escapeAttr(modelsText)}">${escapeHtml(modelsText)}</span></td>
@@ -685,15 +849,15 @@ function renderSessionsTable(sessions) {
   renderPageButtons(totalPages);
 }
 
-function renderPageButtons(totalPages) {
-  const container = document.getElementById('page-buttons');
+function renderPaginationButtons(container, activePage, totalPages) {
+  if (!container) return;
   if (totalPages <= 1) {
     container.innerHTML = '';
     return;
   }
 
   let buttons = '';
-  buttons += `<button class="page-btn ${currentPage === 1 ? 'disabled' : ''}" data-page="${currentPage - 1}" ${currentPage === 1 ? 'disabled' : ''}>‹</button>`;
+  buttons += `<button class="page-btn ${activePage === 1 ? 'disabled' : ''}" data-page="${activePage - 1}" ${activePage === 1 ? 'disabled' : ''}>‹</button>`;
 
   const maxVisible = 7;
   let pages = [];
@@ -702,11 +866,11 @@ function renderPageButtons(totalPages) {
     pages = Array.from({ length: totalPages }, (_, i) => i + 1);
   } else {
     pages = [1];
-    let start = Math.max(2, currentPage - 2);
-    let end = Math.min(totalPages - 1, currentPage + 2);
+    let start = Math.max(2, activePage - 2);
+    let end = Math.min(totalPages - 1, activePage + 2);
 
-    if (currentPage <= 3) end = Math.min(5, totalPages - 1);
-    if (currentPage >= totalPages - 2) start = Math.max(2, totalPages - 4);
+    if (activePage <= 3) end = Math.min(5, totalPages - 1);
+    if (activePage >= totalPages - 2) start = Math.max(2, totalPages - 4);
 
     if (start > 2) pages.push('...');
     for (let i = start; i <= end; i++) pages.push(i);
@@ -718,12 +882,16 @@ function renderPageButtons(totalPages) {
     if (p === '...') {
       buttons += `<span class="page-ellipsis">…</span>`;
     } else {
-      buttons += `<button class="page-btn ${p === currentPage ? 'active' : ''}" data-page="${p}">${p}</button>`;
+      buttons += `<button class="page-btn ${p === activePage ? 'active' : ''}" data-page="${p}">${p}</button>`;
     }
   }
 
-  buttons += `<button class="page-btn ${currentPage === totalPages ? 'disabled' : ''}" data-page="${currentPage + 1}" ${currentPage === totalPages ? 'disabled' : ''}>›</button>`;
+  buttons += `<button class="page-btn ${activePage === totalPages ? 'disabled' : ''}" data-page="${activePage + 1}" ${activePage === totalPages ? 'disabled' : ''}>›</button>`;
   container.innerHTML = buttons;
+}
+
+function renderPageButtons(totalPages) {
+  renderPaginationButtons(document.getElementById('page-buttons'), currentPage, totalPages);
 }
 
 function refreshTable() {
@@ -801,6 +969,7 @@ function getCurrentFilter() {
     from,
     to,
     source: filterSource,
+    agent: filterAgent,
     provider: filterProvider || null,
     model: filterModel || null,
   };
@@ -811,6 +980,7 @@ function rerender(resetPage = false) {
   if (!fullData) return;
   const filter = getCurrentFilter();
   populateSourceOptions();
+  populateAgentOptions();
   renderSourceStatus();
   populateDimensionOptions(filter.from, filter.to);
   applyFilter(filter, resetPage);
@@ -818,6 +988,13 @@ function rerender(resetPage = false) {
 
 function selectSource(sourceId) {
   filterSource = sourceId || 'all';
+  filterProvider = '';
+  filterModel = '';
+  rerender(true);
+}
+
+function selectAgent(agentId) {
+  filterAgent = agentId || 'all';
   filterProvider = '';
   filterModel = '';
   rerender(true);
@@ -837,12 +1014,14 @@ function applyDateRange(rangeKey, resetPage = true) {
   });
 
   populateSourceOptions();
+  populateAgentOptions();
   renderSourceStatus();
   populateDimensionOptions(from, to);
   applyFilter({
     from,
     to,
     source: filterSource,
+    agent: filterAgent,
     provider: filterProvider || null,
     model: filterModel || null,
   }, resetPage);
@@ -853,17 +1032,26 @@ function applyDateRange(rangeKey, resetPage = true) {
  * @param {{ from: string|null, to: string|null, provider: string|null, model: string|null }} filter
  * @param {boolean} resetPage
  */
+function handleProviderChartSelect(providerKey) {
+  if (!providerKey) return;
+  filterProvider = filterProvider === providerKey ? '' : providerKey;
+  filterModel = '';
+  rerender(true);
+}
+
 function applyFilter(filter, resetPage = true) {
   if (!fullData) return;
 
   const filteredData = filterData(fullData, filter);
 
+  if (resetPage) breakdownPage = 1;
   renderSummaryCards(filteredData.summary);
   renderSourceOverview(filter);
+  renderAgentOverview(filter);
   renderDimensionSummary(filteredData);
   renderBreakdownTable(filteredData);
   destroyCharts();
-  renderCharts(filteredData, { timelineMetric });
+  renderCharts(filteredData, { timelineMetric, onSelectProvider: handleProviderChartSelect });
 
   allSessions = filteredData.sessions;
   if (resetPage) currentPage = 1;
@@ -874,7 +1062,7 @@ function rerenderChartsOnly() {
   if (!fullData) return;
   const filteredData = filterData(fullData, getCurrentFilter());
   destroyCharts();
-  renderCharts(filteredData, { timelineMetric });
+  renderCharts(filteredData, { timelineMetric, onSelectProvider: handleProviderChartSelect });
 }
 
 function renderDataFromFull(resetPage = false) {
@@ -967,6 +1155,21 @@ function bindEventsOnce() {
     if (row) selectSource(row.dataset.sourceOverviewId);
   });
 
+  const agentSelect = document.getElementById('agent-filter');
+  if (agentSelect) {
+    agentSelect.addEventListener('change', (e) => {
+      selectAgent(e.target.value);
+    });
+  }
+
+  const agentOverview = document.getElementById('agent-overview');
+  if (agentOverview) {
+    agentOverview.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-agent-overview-id]');
+      if (row) selectAgent(row.dataset.agentOverviewId);
+    });
+  }
+
   document.getElementById('provider-filter').addEventListener('change', (e) => {
     filterProvider = e.target.value;
     // Provider 变更后，已选 model 若不属于该 provider 则失效
@@ -985,6 +1188,7 @@ function bindEventsOnce() {
 
   document.getElementById('clear-dimension-filter').addEventListener('click', () => {
     filterSource = 'all';
+    filterAgent = 'all';
     filterProvider = '';
     filterModel = '';
     rerender(true);
@@ -993,6 +1197,7 @@ function bindEventsOnce() {
   document.querySelectorAll('#breakdown-dimension .dim-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       breakdownDimension = btn.dataset.dimension;
+      breakdownPage = 1;
       document.querySelectorAll('#breakdown-dimension .dim-btn').forEach((b) => {
         b.classList.toggle('active', b === btn);
       });
@@ -1002,6 +1207,7 @@ function bindEventsOnce() {
 
   document.getElementById('model-group-canonical').addEventListener('change', (e) => {
     groupByCanonical = e.target.checked;
+    breakdownPage = 1;
     rerender(false);
   });
 
@@ -1014,9 +1220,45 @@ function bindEventsOnce() {
         breakdownSort = field;
         breakdownAsc = false;
       }
+      breakdownPage = 1;
       rerender(false);
     });
   });
+
+  const breakdownSearchEl = document.getElementById('breakdown-search-input');
+  if (breakdownSearchEl) {
+    let breakdownSearchTimer;
+    breakdownSearchEl.addEventListener('input', () => {
+      clearTimeout(breakdownSearchTimer);
+      breakdownSearchTimer = setTimeout(() => {
+        breakdownSearch = breakdownSearchEl.value || '';
+        breakdownPage = 1;
+        if (lastFilteredBreakdownData) renderBreakdownTable(lastFilteredBreakdownData);
+      }, 150);
+    });
+  }
+
+  const breakdownPageSizeEl = document.getElementById('breakdown-page-size');
+  if (breakdownPageSizeEl) {
+    breakdownPageSizeEl.addEventListener('change', (e) => {
+      const val = e.target.value;
+      breakdownPageSize = val === 'all' ? 'all' : parseInt(val, 10) || 10;
+      breakdownPage = 1;
+      if (lastFilteredBreakdownData) renderBreakdownTable(lastFilteredBreakdownData);
+    });
+  }
+
+  const breakdownPageButtonsEl = document.getElementById('breakdown-page-buttons');
+  if (breakdownPageButtonsEl) {
+    breakdownPageButtonsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.page-btn');
+      if (!btn || btn.disabled) return;
+      const page = parseInt(btn.dataset.page, 10);
+      if (isNaN(page) || page < 1) return;
+      breakdownPage = page;
+      if (lastFilteredBreakdownData) renderBreakdownTable(lastFilteredBreakdownData);
+    });
+  }
 
   // 点击明细行下钻为筛选条件；再次点击已选中的行则取消
   const breakdownBody = document.getElementById('breakdown-tbody');

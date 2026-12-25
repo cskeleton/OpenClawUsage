@@ -479,7 +479,7 @@ describe('multi-source HTTP and MCP integration', () => {
     await setup();
     const handlers = createMcpServer().__handlers;
     const listed = await handlers.listTools();
-    expect(listed.tools.find((tool) => tool.name === 'get_total_usage').inputSchema.properties).toEqual({});
+    expect(Object.keys(listed.tools.find((tool) => tool.name === 'get_total_usage').inputSchema.properties)).toEqual(['agent']);
     const response = await handlers.callTool({ params: { name: 'get_total_usage', arguments: {} } });
     const summary = JSON.parse(response.content[0].text);
     const stats = await getStats({ waitForRefresh: true });

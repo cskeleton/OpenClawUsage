@@ -38,11 +38,12 @@ function call(name, args = {}) {
 }
 
 describe('MCP listTools', () => {
-  it('returns 8 tool descriptors covering the expected names', async () => {
+  it('returns 9 tool descriptors covering the expected names', async () => {
     const res = await handlers.listTools();
-    expect(res.tools.length).toBe(8);
+    expect(res.tools.length).toBe(9);
     const names = res.tools.map((t) => t.name);
     expect(names).toEqual(expect.arrayContaining([
+      'list_agent_sources',
       'get_total_usage',
       'get_usage_by_provider',
       'get_usage_by_model',

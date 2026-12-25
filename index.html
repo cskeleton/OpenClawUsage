@@ -107,6 +107,12 @@
               <option value="all" data-i18n="dashboard.allSources">全部来源</option>
             </select>
           </label>
+          <label class="dimension-field" id="agent-filter-wrap" hidden>
+            <span class="dimension-label" data-i18n="dashboard.filterAgent">Agent</span>
+            <select id="agent-filter" class="select-filter" aria-label="Agent" data-i18n-attr="aria-label:dashboard.filterAgent">
+              <option value="all" data-i18n="dashboard.allAgents">全部 Agent</option>
+            </select>
+          </label>
           <label class="dimension-field">
             <span class="dimension-label" data-i18n="dashboard.filterProvider">Provider</span>
             <select id="provider-filter" class="select-filter">
@@ -136,6 +142,14 @@
         <div class="source-overview-rows" id="source-overview-rows"></div>
       </section>
 
+      <!-- Agent Overview -->
+      <section class="source-overview glass-card" id="agent-overview" hidden aria-labelledby="agent-overview-title">
+        <div class="source-overview-header">
+          <h3 id="agent-overview-title" data-i18n="dashboard.agentOverviewTitle">Agent 概览</h3>
+        </div>
+        <div class="source-overview-rows" id="agent-overview-rows"></div>
+      </section>
+
       <!-- Charts Row -->
       <section class="charts-section">
         <div class="chart-container glass-card">
@@ -148,9 +162,17 @@
           </div>
           <canvas id="chart-timeline"></canvas>
         </div>
-        <div class="chart-container glass-card">
-          <h3 data-i18n="dashboard.chartProvider">Provider 费用分布</h3>
-          <canvas id="chart-provider"></canvas>
+        <div class="chart-container glass-card provider-chart-card">
+          <div class="chart-title-row">
+            <h3 data-i18n="dashboard.chartProvider">Provider 费用分布</h3>
+            <nav id="provider-chart-breadcrumb" class="provider-breadcrumb" aria-label="Provider 费用层级" data-i18n-attr="aria-label:dashboard.providerBreadcrumbAria" hidden></nav>
+          </div>
+          <div class="provider-chart-body">
+            <div class="provider-canvas-wrap">
+              <canvas id="chart-provider"></canvas>
+            </div>
+            <div id="provider-chart-legend" class="provider-legend" role="list"></div>
+          </div>
         </div>
       </section>
 
@@ -183,6 +205,7 @@
         <div class="table-header">
           <h3 data-i18n="dashboard.breakdownTitle">Provider / Model 消耗明细</h3>
           <div class="table-controls">
+            <input type="text" id="breakdown-search-input" class="search-input" placeholder="搜索 Provider / Model..." data-i18n-attr="placeholder:dashboard.breakdownSearchPlaceholder" />
             <div class="breakdown-dimension" role="group" id="breakdown-dimension" aria-label="统计维度" data-i18n-attr="aria-label:dashboard.breakdownDimensionGroup">
               <button type="button" class="dim-btn active" data-dimension="provider" data-i18n="dashboard.byProvider">按 Provider</button>
               <button type="button" class="dim-btn" data-dimension="model" data-i18n="dashboard.byModel">按 Model</button>
@@ -213,6 +236,23 @@
             <tfoot id="breakdown-tfoot"></tfoot>
           </table>
         </div>
+        <div class="pagination" id="breakdown-pagination">
+          <div class="pagination-info" id="breakdown-pagination-info"></div>
+          <div class="pagination-controls">
+            <div class="page-size-selector">
+              <span data-i18n="dashboard.perPage">每页</span>
+              <select id="breakdown-page-size" class="select-filter">
+                <option value="10" selected>10</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="all" data-i18n="dashboard.pageSizeAll">全部</option>
+              </select>
+              <span data-i18n="dashboard.rows">条</span>
+            </div>
+            <div class="page-buttons" id="breakdown-page-buttons"></div>
+          </div>
+        </div>
       </section>
 
       <!-- Sessions Table -->
@@ -235,6 +275,7 @@
             <colgroup>
               <col class="col-status" />
               <col class="col-source" />
+              <col class="col-agent" id="sessions-col-group-agent" hidden />
               <col class="col-session-id" />
               <col class="col-provider" />
               <col class="col-model" />
@@ -249,6 +290,7 @@
               <tr>
                 <th data-sort="status" data-i18n="dashboard.tableStatus">状态</th>
                 <th data-sort="sourceLabel" data-i18n="dashboard.tableSource">Source</th>
+                <th data-sort="agent" id="sessions-col-agent" hidden data-i18n="dashboard.tableAgent">Agent</th>
                 <th data-sort="id" data-i18n="dashboard.tableSessionId">Session ID</th>
                 <th data-sort="providers" data-i18n="dashboard.tableProvider">Provider</th>
                 <th data-sort="models" data-i18n="dashboard.tableModel">Model</th>

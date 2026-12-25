@@ -54,6 +54,9 @@ export function namespaceFileContributions(
       session,
       sourceId,
       sourceLabel,
+      ...(typeof contribution?.agent === 'string' && contribution.agent
+        ? { agent: contribution.agent }
+        : {}),
     };
   }
   return output;
@@ -273,6 +276,9 @@ export function mergeFileContributions(filesMap, pricingConfig, { tzOffsetMinute
       archivedAt: contribution.session.archivedAt,
       ...(typeof contribution.sourceId === 'string'
         ? { sourceId: contribution.sourceId, sourceLabel: contribution.sourceLabel }
+        : {}),
+      ...(typeof contribution.agent === 'string' && contribution.agent
+        ? { agent: contribution.agent }
         : {}),
       providers: new Set(),
       models: new Set(),

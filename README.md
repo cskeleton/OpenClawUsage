@@ -83,6 +83,25 @@
 
 ## 📊 数据来源与原理
 
+本工具除 OpenClaw 本身外，还支持自动探测并纳入本机其他 5 个编码/桌面 Agent 的用量统计（**全部只读、零新增依赖**）：
+
+| Agent ID | 默认本地路径 | 环境变量覆盖 | 说明 |
+| --- | --- | --- | --- |
+| `openclaw` | `$OPENCLAW_CONFIG_DIR/agents/main/agent/openclaw-agent.sqlite` | `OPENCLAW_CONFIG_DIR` | 始终启用；只读打开 |
+| `codex` | `~/.codex` | `OPENCLAW_USAGE_CODEX_DIR` | 扫描 `sessions/` 与 `archived_sessions/`（含 `.jsonl.zst`）；自动扣除 `cached_input_tokens` 避免重复计费 |
+| `antigravity` | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli` | `OPENCLAW_USAGE_ANTIGRAVITY_DIR`、`OPENCLAW_USAGE_ANTIGRAVITY_CLI_DIR` | 默认仅读取字段完整的 `.db`（Desktop + CLI，监测 `.db-wal`）；可在设置页开启旧 `.pb` 的 `transcript.jsonl` 回退 |
+| `claude-code` | `~/.claude/projects` | `OPENCLAW_USAGE_CLAUDE_DIR` | 仅采集精确逐请求 `.jsonl`（按 `message.id` 去重）；不导入 `stats-cache.json`。如需保留更长历史，可在 Claude Code 设置中调大 `cleanupPeriodDays` |
+| `dsh` | `~/.dsh/sessions` | `OPENCLAW_USAGE_DSH_DIR` | 解压 `session.v{3,4}.jsonl.zstd` 并解析 `assistant/message` |
+| `kimi-code` | `~/.kimi-code/sessions` | `OPENCLAW_USAGE_KIMI_DIR` | 解析 `agents/*/wire.jsonl` 的 `usage.record` 并读取 `state.json` 归档状态 |
+
+- **配置与安全边界**：`$OPENCLAW_CONFIG_DIR/openclaw-usage-agents.json`（默认 `autoDetect: true`、`syncIncludeExternalAgents: true`）。Web 设置页只能开关这 5 个内置 Agent、修改展示名称或切换 Antigravity `.pb` 回退，**不允许传入任意宿主机路径**；如需覆盖目录，请使用上表环境变量。
+- **独立增量缓存**：各外部 Agent 单独维护 `$OPENCLAW_CONFIG_DIR/cache/openclaw-usage/agents/<agentId>-v1.json` 与锁文件，互不阻塞。
+- **订阅制成本口径**：Codex / Antigravity / Claude Code / Kimi Code 本地日志不含 USD 账面价，统一通过 `pricing.js` v2 规则（`models.dev` 自动匹配或手动单价）计算 **API 等价估算成本**。
+- **CLI 命令**：`openclaw-usage agents [--json]` 查看探测状态与已索引会话数；`openclaw-usage refresh [--agent <id>] [--full]` 刷新缓存。
+- **设计规格**：见 [2026-12-25 多 Agent 用量统一统计设计](docs/superpowers/specs/2026-12-25-multi-agent-usage-collection-design.md)。
+
+### OpenClaw 主数据源
+
 本工具通过只读访问 OpenClaw 本地 SQLite 会话数据库实现统计（OpenClaw 2026.8.2+ 架构；旧版 JSONL 会话文件已废弃，历史数据在首次启动时从旧缓存一次性冻结迁移）：
 
 - **目标数据库**：`$OPENCLAW_CONFIG_DIR/agents/main/agent/openclaw-agent.sqlite`（未设置环境变量时默认为 `~/.openclaw/agents/main/agent/openclaw-agent.sqlite`）；以只读模式打开，不影响 OpenClaw 网关写入。**该路径不受 `agents.defaults.workspace` 影响**——workspace 仅是 legacy 定价文件的探测来源之一（见上文「价格配置文件路径」）。
@@ -117,7 +136,8 @@
 - **API `cache` 字段**：`GET /api/stats` 响应顶层含 `cache.state`（`fresh | refreshing | stale`）、`revision`、`sourceId`、`checkedAt`。
 - **MCP**：`refresh_stats_cache` 默认增量，可选 `full: true` 全量重建；价格相关工具不触发统计聚合。
 
-完整行为、缓存结构与验收标准见[设计规格](docs/superpowers/specs/2026-08-01-persistent-incremental-stats-cache.md)（SQLite 数据源架构见 [2026-09-03 SQLite 迁移规格](docs/superpowers/specs/2026-09-03-sqlite-session-source.md)）。
+- **接收端自动聚合**：即使远端接收端（如 `claw`）未安装某个 Agent，只要出站快照携带 `agent` 字段（`syncIncludeExternalAgents: true` 默认开启），接收端也会自动发现并支持按 `Source × Agent` 交叉筛选；缺失 `agent` 字段的旧快照默认归为 `openclaw`。
+- **完整行为、缓存结构与验收标准**见[设计规格](docs/superpowers/specs/2026-08-01-persistent-incremental-stats-cache.md)（SQLite 数据源架构见 [2026-09-03 SQLite 迁移规格](docs/superpowers/specs/2026-09-03-sqlite-session-source.md)）。
 
 ## 🔄 多来源 SSH 同步与统一统计
 

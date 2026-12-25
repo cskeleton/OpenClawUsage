@@ -38,6 +38,25 @@ A standalone token usage statistics and visualization tool for OpenClaw. It read
 
 ## 📊 Data Source & Logic
 
+In addition to OpenClaw itself, this tool auto-detects and aggregates usage from 5 other local coding/desktop agents (**read-only, zero extra npm dependencies**):
+
+| Agent ID | Default Local Path | Env Override | Notes |
+| --- | --- | --- | --- |
+| `openclaw` | `$OPENCLAW_CONFIG_DIR/agents/main/agent/openclaw-agent.sqlite` | `OPENCLAW_CONFIG_DIR` | Always enabled; opened read-only |
+| `codex` | `~/.codex` | `OPENCLAW_USAGE_CODEX_DIR` | Scans `sessions/` & `archived_sessions/` (including `.jsonl.zst`); subtracts `cached_input_tokens` from `input_tokens` |
+| `antigravity` | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli` | `OPENCLAW_USAGE_ANTIGRAVITY_DIR`, `OPENCLAW_USAGE_ANTIGRAVITY_CLI_DIR` | Reads complete `.db` files by default (Desktop + CLI, tracks `.db-wal`); optional legacy `.pb` `transcript.jsonl` fallback in Settings |
+| `claude-code` | `~/.claude/projects` | `OPENCLAW_USAGE_CLAUDE_DIR` | Parses exact per-request `.jsonl` only (deduplicated by `message.id`); ignores `stats-cache.json`. Increase Claude Code `cleanupPeriodDays` to retain older logs |
+| `dsh` | `~/.dsh/sessions` | `OPENCLAW_USAGE_DSH_DIR` | Decompresses `session.v{3,4}.jsonl.zstd` and parses `assistant/message` |
+| `kimi-code` | `~/.kimi-code/sessions` | `OPENCLAW_USAGE_KIMI_DIR` | Parses `usage.record` in `agents/*/wire.jsonl` and reads `state.json` archive state |
+
+- **Config & security boundary**: `$OPENCLAW_CONFIG_DIR/openclaw-usage-agents.json` (defaults to `autoDetect: true`, `syncIncludeExternalAgents: true`). Settings UI can only toggle the 5 built-in agents, edit display labels, or toggle Antigravity's `.pb` fallback — **arbitrary host paths are rejected**; use the env vars above to override paths.
+- **Per-agent incremental cache**: Each external agent keeps its own `$OPENCLAW_CONFIG_DIR/cache/openclaw-usage/agents/<agentId>-v1.json` and lock file.
+- **Estimated pricing for subscription agents**: Local logs for Codex / Antigravity / Claude Code / Kimi Code do not carry USD book costs; unified API-equivalent costs are computed via `pricing.js` v2 (`models.dev` matching or manual rules).
+- **CLI commands**: `openclaw-usage agents [--json]` prints detection status and indexed session counts; `openclaw-usage refresh [--agent <id>] [--full]` refreshes caches.
+- **Design spec**: [2026-12-25 Multi-Agent Usage Collection Design](docs/superpowers/specs/2026-12-25-multi-agent-usage-collection-design.md).
+
+### OpenClaw Primary Source
+
 The tool reads OpenClaw's local SQLite session database in read-only mode (OpenClaw 2026.8.2+ architecture; the legacy JSONL session files are obsolete — their history is frozen in one shot from the old cache on first launch):
 
 - **Target Database**: `$OPENCLAW_CONFIG_DIR/agents/main/agent/openclaw-agent.sqlite` (defaults to `~/.openclaw/agents/main/agent/openclaw-agent.sqlite` when the env var is unset), opened read-only so the OpenClaw gateway keeps writing unaffected. **This path is NOT affected by `agents.defaults.workspace`** — workspace is only one of the legacy pricing-file probe sources (see "Pricing Config File Path" below).
@@ -72,7 +91,8 @@ The tool reads OpenClaw's local SQLite session database in read-only mode (OpenC
 - **API `cache` field**: `GET /api/stats` includes top-level `cache.state` (`fresh | refreshing | stale`), `revision`, `sourceId`, and `checkedAt`.
 - **MCP**: `refresh_stats_cache` is incremental by default; optional `full: true` performs a full rebuild. Pricing tools do not trigger stats aggregation.
 
-See the [design specification](docs/superpowers/specs/2026-08-01-persistent-incremental-stats-cache.md) for behavior, cache structure, and acceptance criteria (SQLite source architecture: [2026-09-03 SQLite migration spec](docs/superpowers/specs/2026-09-03-sqlite-session-source.md)).
+- **Cross-machine aggregation**: When `syncIncludeExternalAgents` is enabled (default), outbound snapshots carry the `agent` field on external agent contributions, and receivers (e.g., `claw`) automatically discover and support `Source × Agent` filtering even without installing those agents locally. Legacy snapshots without `agent` default to `openclaw`.
+- See the [design specification](docs/superpowers/specs/2026-08-01-persistent-incremental-stats-cache.md) for behavior, cache structure, and acceptance criteria (SQLite source architecture: [2026-09-03 SQLite migration spec](docs/superpowers/specs/2026-09-03-sqlite-session-source.md)).
 
 ## 🔄 Multi-source SSH sync and unified pricing
 

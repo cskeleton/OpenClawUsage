@@ -1,5 +1,6 @@
 // Chart.js via CDN — loaded dynamically
 import { t } from './i18n.js';
+import { escapeHtml, escapeAttr } from './util.js';
 import { buildModelChartRows } from './model-chart-data.js';
 
 let Chart;
@@ -480,29 +481,247 @@ function renderTimelineChart(byDate, metric = 'tokens', byHour = null) {
   });
 }
 
-// ---- Provider Doughnut ----
-function renderProviderChart(byProvider) {
+// ---- Provider Doughnut (Multi-level drill-down) ----
+
+export const PROVIDER_TOP_COUNT = 7;
+
+const PROVIDER_OTHER_COLOR = { bg: 'rgba(148, 163, 184, 0.45)', border: '#94a3b8' };
+
+let providerDrillState = {
+  level: 0,
+  signature: '',
+  byProvider: null,
+  onSelectProvider: null,
+};
+
+function computeProviderSignature(byProvider) {
+  if (!byProvider || typeof byProvider !== 'object') return '';
+  return Object.entries(byProvider)
+    .filter(([, stats]) => Number.isFinite(stats?.totalCost) && stats.totalCost > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, stats]) => `${k}:${stats.totalCost}`)
+    .join('|');
+}
+
+/**
+ * 构建指定层级的 Provider 费用分布切片（过滤 $0、按费用降序）。
+ * 剩余项数 <= topCount + 1 时直接展开展示，避免产生「其他 (1 个)」多余包装。
+ * @param {Record<string, { totalCost?: number }>} byProvider
+ * @param {{ level?: number, topCount?: number }} [options]
+ */
+export function buildProviderChartLevel(byProvider, { level = 0, topCount = PROVIDER_TOP_COUNT } = {}) {
+  const safeTop = Math.max(1, Math.floor(topCount) || PROVIDER_TOP_COUNT);
+  const sorted = Object.entries(byProvider || {})
+    .filter(([, stats]) => Number.isFinite(stats?.totalCost) && stats.totalCost > 0)
+    .map(([key, stats]) => ({ key, cost: stats.totalCost }))
+    .sort((a, b) => (b.cost - a.cost) || a.key.localeCompare(b.key));
+
+  if (sorted.length === 0) {
+    return {
+      empty: true,
+      items: [],
+      level: 0,
+      maxLevel: 0,
+      levelTotal: 0,
+      grandTotal: 0,
+      breadcrumbs: [],
+    };
+  }
+
+  const grandTotal = sorted.reduce((sum, item) => sum + item.cost, 0);
+  const maxLevel = sorted.length <= safeTop + 1
+    ? 0
+    : Math.ceil((sorted.length - (safeTop + 1)) / safeTop);
+  const clampedLevel = Math.max(0, Math.min(Math.floor(level) || 0, maxLevel));
+
+  const remaining = sorted.slice(clampedLevel * safeTop);
+  const levelTotal = remaining.reduce((sum, item) => sum + item.cost, 0);
+  const toShare = (cost, total) => (total > 0 ? (cost / total) * 100 : 0);
+
+  let items;
+  if (remaining.length <= safeTop + 1) {
+    items = remaining.map((item) => ({
+      key: item.key,
+      cost: item.cost,
+      isOther: false,
+      count: 1,
+      levelShare: toShare(item.cost, levelTotal),
+      globalShare: toShare(item.cost, grandTotal),
+    }));
+  } else {
+    const head = remaining.slice(0, safeTop);
+    const tail = remaining.slice(safeTop);
+    const otherCost = tail.reduce((sum, item) => sum + item.cost, 0);
+    items = [
+      ...head.map((item) => ({
+        key: item.key,
+        cost: item.cost,
+        isOther: false,
+        count: 1,
+        levelShare: toShare(item.cost, levelTotal),
+        globalShare: toShare(item.cost, grandTotal),
+      })),
+      {
+        key: '__other__',
+        cost: otherCost,
+        isOther: true,
+        count: tail.length,
+        levelShare: toShare(otherCost, levelTotal),
+        globalShare: toShare(otherCost, grandTotal),
+      },
+    ];
+  }
+
+  const breadcrumbs = [];
+  for (let lvl = 0; lvl <= clampedLevel; lvl += 1) {
+    const rem = sorted.slice(lvl * safeTop);
+    breadcrumbs.push({
+      level: lvl,
+      isRoot: lvl === 0,
+      count: rem.length,
+      cost: rem.reduce((sum, item) => sum + item.cost, 0),
+    });
+  }
+
+  return {
+    empty: false,
+    items,
+    level: clampedLevel,
+    maxLevel,
+    levelTotal,
+    grandTotal,
+    breadcrumbs,
+  };
+}
+
+function renderProviderBreadcrumb(data) {
+  const nav = document.getElementById('provider-chart-breadcrumb');
+  if (!nav) return;
+  if (data.empty || data.level === 0) {
+    nav.hidden = true;
+    nav.innerHTML = '';
+    return;
+  }
+  nav.hidden = false;
+  nav.innerHTML = data.breadcrumbs.map((crumb, idx) => {
+    const label = crumb.isRoot
+      ? `${t('dashboard.providerLevelAll')} (${crumb.count})`
+      : `${t('dashboard.providerLevelN', { level: crumb.level + 1 })} (${crumb.count})`;
+    const sep = idx > 0 ? '<span class="provider-breadcrumb-sep" aria-hidden="true">›</span>' : '';
+    if (crumb.level === data.level) {
+      return `${sep}<span class="provider-breadcrumb-current" aria-current="step">${escapeHtml(label)}</span>`;
+    }
+    return `${sep}<button type="button" class="provider-breadcrumb-btn" data-provider-level="${crumb.level}">${escapeHtml(label)}</button>`;
+  }).join('');
+
+  nav.querySelectorAll('[data-provider-level]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetLevel = Number(btn.dataset.providerLevel);
+      if (!Number.isInteger(targetLevel)) return;
+      providerDrillState.level = targetLevel;
+      renderProviderChart(providerDrillState.byProvider, {
+        onSelectProvider: providerDrillState.onSelectProvider,
+      });
+    });
+  });
+}
+
+function renderProviderLegend(data, colors) {
+  const legend = document.getElementById('provider-chart-legend');
+  if (!legend) return;
+  if (data.empty) {
+    legend.innerHTML = '';
+    return;
+  }
+
+  legend.innerHTML = data.items.map((item, i) => {
+    const color = colors[i];
+    const label = item.isOther
+      ? `${t('dashboard.providerOther', { count: item.count })} ›`
+      : item.key;
+    const subShare = data.level > 0
+      ? `<span class="provider-legend-global">${escapeHtml(t('dashboard.providerGlobalShare', { share: `${item.globalShare.toFixed(1)}%` }))}</span>`
+      : '';
+    const title = item.isOther
+      ? `${t('dashboard.providerOther', { count: item.count })} · ${t('dashboard.providerDrillHint')}`
+      : item.key;
+    return `
+      <button type="button" class="provider-legend-item${item.isOther ? ' is-other' : ''}" role="listitem" data-provider-index="${i}" title="${escapeAttr(title)}">
+        <span class="provider-legend-dot" style="background:${escapeAttr(color.bg)};border-color:${escapeAttr(color.border)}"></span>
+        <span class="provider-legend-name">${escapeHtml(label)}</span>
+        <span class="provider-legend-metrics">
+          <span class="provider-legend-cost">${escapeHtml(formatCostValue(item.cost))}</span>
+          <span class="provider-legend-share">${escapeHtml(`${item.levelShare.toFixed(1)}%`)}${subShare}</span>
+        </span>
+      </button>
+    `;
+  }).join('');
+
+  legend.querySelectorAll('[data-provider-index]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.providerIndex);
+      const item = data.items[idx];
+      if (!item) return;
+      if (item.isOther) {
+        providerDrillState.level += 1;
+        renderProviderChart(providerDrillState.byProvider, {
+          onSelectProvider: providerDrillState.onSelectProvider,
+        });
+      } else {
+        providerDrillState.onSelectProvider?.(item.key);
+      }
+    });
+  });
+}
+
+function renderProviderChart(byProvider, { onSelectProvider = null } = {}) {
   const ctx = document.getElementById('chart-provider');
   if (!ctx) return;
 
-  const providers = Object.keys(byProvider);
-  if (providers.length === 0) {
+  if (chartInstances.provider) {
+    chartInstances.provider.destroy();
+    chartInstances.provider = null;
+  }
+
+  const signature = computeProviderSignature(byProvider);
+  if (signature !== providerDrillState.signature) {
+    providerDrillState.level = 0;
+    providerDrillState.signature = signature;
+  }
+  providerDrillState.byProvider = byProvider;
+  providerDrillState.onSelectProvider = onSelectProvider;
+
+  const data = buildProviderChartLevel(byProvider, { level: providerDrillState.level });
+  providerDrillState.level = data.level;
+
+  if (data.empty) {
+    renderProviderBreadcrumb(data);
+    renderProviderLegend(data, []);
     renderEmptyChart(ctx, t('dashboard.chartEmptyProvider'));
     return;
   }
   clearEmptyChart(ctx);
 
-  const costs = providers.map((p) => byProvider[p].totalCost);
+  const colors = data.items.map((item, i) => (
+    item.isOther ? PROVIDER_OTHER_COLOR : getColor(i)
+  ));
+  const labels = data.items.map((item) => (
+    item.isOther ? t('dashboard.providerOther', { count: item.count }) : item.key
+  ));
+  const costs = data.items.map((item) => item.cost);
+
+  renderProviderBreadcrumb(data);
+  renderProviderLegend(data, colors);
 
   chartInstances.provider = new Chart(ctx, {
     type: 'doughnut',
     data: {
-      labels: providers,
+      labels,
       datasets: [
         {
           data: costs,
-          backgroundColor: providers.map((_, i) => getColor(i).bg),
-          borderColor: providers.map((_, i) => getColor(i).border),
+          backgroundColor: colors.map((c) => c.bg),
+          borderColor: colors.map((c) => c.border),
           borderWidth: 2,
           hoverOffset: 8,
         },
@@ -511,13 +730,34 @@ function renderProviderChart(byProvider) {
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      cutout: '65%',
+      cutout: '64%',
+      onClick: (_event, elements) => {
+        if (!elements?.length) return;
+        const idx = elements[0].index;
+        const item = data.items[idx];
+        if (!item) return;
+        if (item.isOther) {
+          providerDrillState.level += 1;
+          renderProviderChart(providerDrillState.byProvider, {
+            onSelectProvider: providerDrillState.onSelectProvider,
+          });
+        } else {
+          providerDrillState.onSelectProvider?.(item.key);
+        }
+      },
       plugins: {
-        legend: { position: 'bottom' },
+        legend: { display: false },
         tooltip: {
           ...getTooltipConfig(),
           callbacks: {
-            label: (ctx) => formatProviderTooltipLabel(ctx.label, ctx.parsed, costs),
+            label: (tipCtx) => {
+              const item = data.items[tipCtx.dataIndex];
+              const base = formatProviderTooltipLabel(tipCtx.label, tipCtx.parsed, costs);
+              if (data.level > 0 && item) {
+                return `${base} · ${t('dashboard.providerGlobalShare', { share: `${item.globalShare.toFixed(1)}%` })}`;
+              }
+              return base;
+            },
           },
         },
       },
@@ -591,7 +831,7 @@ export function destroyCharts() {
   }
 }
 
-export async function renderCharts(data, { timelineMetric = 'tokens' } = {}) {
+export async function renderCharts(data, { timelineMetric = 'tokens', onSelectProvider = null } = {}) {
   const generation = ++renderGeneration;
 
   await loadChartJs();
@@ -601,6 +841,6 @@ export async function renderCharts(data, { timelineMetric = 'tokens' } = {}) {
   setChartDefaults();
 
   renderTimelineChart(data.byDate, timelineMetric, data.byHour);
-  renderProviderChart(data.byProvider);
+  renderProviderChart(data.byProvider, { onSelectProvider });
   renderModelChart(data.byModel);
 }

@@ -191,8 +191,11 @@ function mapContribution(fileKey, contribution) {
     .update(fileKey)
     .digest('hex');
 
-  return {
+  const mapped = {
     contributionId,
+    ...(typeof contribution?.agent === 'string' && contribution.agent && contribution.agent !== 'openclaw'
+      ? { agent: contribution.agent }
+      : {}),
     session: {
       id: typeof session.id === 'string' ? session.id : 'unknown',
       status: typeof session.status === 'string' ? session.status : 'active',
@@ -212,6 +215,7 @@ function mapContribution(fileKey, contribution) {
       : [],
     hasRecords: contribution?.hasRecords === true,
   };
+  return mapped;
 }
 
 function getCacheFiles(cacheSnapshot) {
@@ -288,6 +292,7 @@ function validateContribution(contribution) {
     !assertObject(contribution) ||
     !hasOnlyKeys(contribution, [
       'contributionId',
+      'agent',
       'session',
       'firstTimestamp',
       'lastTimestamp',
@@ -295,6 +300,7 @@ function validateContribution(contribution) {
       'hasRecords',
     ]) ||
     !safeText(contribution.contributionId, 128) ||
+    (Object.hasOwn(contribution, 'agent') && !strictIdentifier(contribution.agent)) ||
     !assertObject(contribution.session) ||
     !hasOnlyKeys(contribution.session, ['id', 'status', 'archivedAt']) ||
     !safeText(contribution.session.id) ||

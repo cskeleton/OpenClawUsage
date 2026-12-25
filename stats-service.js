@@ -15,6 +15,26 @@ import {
   SYNC_CONFIG_FILENAME,
 } from './sync-config.js';
 import { loadImportedSnapshots } from './sync-snapshot.js';
+import {
+  isAgentEffectivelyEnabled,
+  loadAgentsConfig,
+  getPublicAgentsConfig,
+} from './agents-config.js';
+import {
+  getAgentContributions,
+  getCachedAgentMeta,
+  resetAgentCacheForTests,
+} from './agent-cache-store.js';
+import {
+  detectAllExternalAgents,
+  getCollector,
+  listExternalCollectors,
+} from './collectors/index.js';
+import {
+  ALL_BUILTIN_AGENT_IDS,
+  OPENCLAW_AGENT_ID,
+  getBuiltinAgentLabel,
+} from './collectors/types-and-utils.js';
 import { loadPricingConfig, loadPricingConfigDetailed, savePricingConfig, validatePricingConfig, resolvePricingConfigPath } from './pricing.js';
 import { rematchObservedKeys } from './pricing-matching-service.js';
 import {
@@ -797,6 +817,9 @@ function canonicalSnapshotIdentity(snapshot) {
   const contributions = snapshot.contributions
     .map((contribution) => ({
       contributionId: contribution.contributionId,
+      agent: typeof contribution.agent === 'string' && contribution.agent
+        ? contribution.agent
+        : OPENCLAW_AGENT_ID,
       session: {
         id: contribution.session.id,
         status: contribution.session.status,
@@ -840,7 +863,13 @@ function canonicalSnapshotIdentity(snapshot) {
   };
 }
 
-function buildCombinedRevision({ localResponse, pricingConfig, syncConfig, importedById }) {
+function buildCombinedRevision({
+  localResponse,
+  pricingConfig,
+  syncConfig,
+  importedById,
+  externalAgents = [],
+}) {
   const imports = syncConfig.imports.allowedSourceIds.map((sourceId) => {
     const imported = importedById.get(sourceId);
     return imported
@@ -862,9 +891,101 @@ function buildCombinedRevision({ localResponse, pricingConfig, syncConfig, impor
       sourceId: localResponse.cache?.sourceId ?? '',
       pricing: buildPricingFingerprint(pricingConfig),
     },
+    ...(externalAgents.length > 0
+      ? {
+          agents: externalAgents.map((a) => ({
+            agentId: a.id,
+            revision: a.revision,
+            enabled: a.enabled,
+          })),
+        }
+      : {}),
     imports,
   };
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+}
+
+function contributionAgentId(contribution) {
+  return typeof contribution?.agent === 'string' && contribution.agent
+    ? contribution.agent
+    : OPENCLAW_AGENT_ID;
+}
+
+function addFilesByAgentSlice(targetByAgent, targetBySourceAgent, sourceId, filesMap) {
+  for (const [key, contribution] of Object.entries(filesMap || {})) {
+    const agentId = contributionAgentId(contribution);
+    if (!Object.hasOwn(targetByAgent, agentId)) targetByAgent[agentId] = Object.create(null);
+    targetByAgent[agentId][key] = contribution;
+
+    if (!Object.hasOwn(targetBySourceAgent, sourceId)) {
+      targetBySourceAgent[sourceId] = Object.create(null);
+    }
+    if (!Object.hasOwn(targetBySourceAgent[sourceId], agentId)) {
+      targetBySourceAgent[sourceId][agentId] = Object.create(null);
+    }
+    targetBySourceAgent[sourceId][agentId][key] = contribution;
+  }
+}
+
+async function collectLocalExternalAgents(agentsConfig, { forceFresh = false, full = false } = {}) {
+  const collectors = listExternalCollectors();
+  return Promise.all(
+    collectors.map(async (collector) => {
+      const cfg = agentsConfig?.agents?.[collector.id] || {
+        enabled: false,
+        label: getBuiltinAgentLabel(collector.id),
+      };
+      const detection = collector.detect(cfg);
+      const enabled = isAgentEffectivelyEnabled(collector.id, agentsConfig, detection.detected);
+      if (!enabled) {
+        return {
+          id: collector.id,
+          label: cfg.label || getBuiltinAgentLabel(collector.id),
+          detected: detection.detected,
+          enabled: false,
+          status: detection.detected ? 'disabled' : 'missing',
+          files: Object.create(null),
+          revision: 0,
+          sessionCount: 0,
+          lastScannedAt: null,
+        };
+      }
+      try {
+        const res = await getAgentContributions(collector, cfg, { forceFresh, full });
+        const prefixedFiles = Object.create(null);
+        for (const [entryKey, contribution] of Object.entries(res.files || {})) {
+          prefixedFiles[`${collector.id}:${entryKey}`] = {
+            ...contribution,
+            agent: collector.id,
+          };
+        }
+        return {
+          id: collector.id,
+          label: cfg.label || getBuiltinAgentLabel(collector.id),
+          detected: detection.detected,
+          enabled: true,
+          status: res.exists ? 'fresh' : 'missing',
+          files: prefixedFiles,
+          revision: res.revision || 0,
+          sessionCount: res.sessionCount || 0,
+          lastScannedAt: res.checkedAt || null,
+        };
+      } catch (err) {
+        console.warn(`[stats-service] 采集 ${collector.id} 失败:`, err?.message || err);
+        return {
+          id: collector.id,
+          label: cfg.label || getBuiltinAgentLabel(collector.id),
+          detected: detection.detected,
+          enabled: true,
+          status: 'error',
+          files: Object.create(null),
+          revision: 0,
+          sessionCount: 0,
+          lastScannedAt: null,
+        };
+      }
+    })
+  );
 }
 
 function statsForContributions(files, pricingConfig, tzOffsetMinutes = 0) {
@@ -875,10 +996,8 @@ function statsForContributions(files, pricingConfig, tzOffsetMinutes = 0) {
 }
 
 /**
- * Build the public multi-source view from the local pricing-independent cache
- * and durable imported snapshots. Imports are loaded on each response so a
- * successful receive, replacement, or removal is visible on the next request
- * without polluting the local stats-v2 cache with foreign identities.
+ * Build the public multi-source & multi-agent view from the local OpenClaw
+ * cache, per-agent incremental caches, and durable imported snapshots.
  */
 export async function getStats(options = {}) {
   // 查看者时区偏移（分钟，UTC+X）：只影响日级归日，不影响 UTC 小时键与汇总合计
@@ -886,13 +1005,36 @@ export async function getStats(options = {}) {
   const localResponse = await getLocalStats(options);
   const pricingConfig = await loadSafePricingConfig();
   const syncConfig = await loadSyncConfig();
+  const agentsConfig = await loadAgentsConfig();
   const publicSync = await getPublicSyncConfig({ syncConfig });
   const snapshots = await loadImportedSnapshots({ syncConfig });
+  const externalAgents = await collectLocalExternalAgents(agentsConfig, {
+    forceFresh: options.forceFresh === true,
+  });
+  const enabledExternal = externalAgents.filter((a) => a.enabled);
+
   const localSource = syncConfig.source;
   const hasSyncConfig = existsSync(join(getOpenClawConfigDir(), SYNC_CONFIG_FILENAME));
+  const hasExternalContributions = enabledExternal.length > 0;
+  const hasForeignAgents = snapshots.some((snapshot) =>
+    (snapshot.contributions || []).some((c) => contributionAgentId(c) !== OPENCLAW_AGENT_ID)
+  );
+  const tagAgents = hasExternalContributions || hasForeignAgents;
+
+  // 合并本机 OpenClaw + 本机已启用外部 Agent
+  const localRawFiles = Object.create(null);
+  for (const [key, contribution] of Object.entries(memory.files || {})) {
+    localRawFiles[key] = tagAgents
+      ? { ...contribution, agent: OPENCLAW_AGENT_ID }
+      : contribution;
+  }
+  for (const agentEntry of enabledExternal) {
+    Object.assign(localRawFiles, agentEntry.files);
+  }
+
   const localFiles = hasSyncConfig || snapshots.length > 0
-    ? namespaceFileContributions(memory.files, localSource.id, localSource.label)
-    : memory.files;
+    ? namespaceFileContributions(localRawFiles, localSource.id, localSource.label)
+    : localRawFiles;
 
   const localStats = {
     ...statsForContributions(localFiles, pricingConfig, tzOffsetMinutes),
@@ -900,19 +1042,30 @@ export async function getStats(options = {}) {
   };
   const allFiles = Object.create(null);
   Object.assign(allFiles, localFiles);
+
+  const filesByAgent = Object.create(null);
+  const filesBySourceAgent = Object.create(null);
+  addFilesByAgentSlice(filesByAgent, filesBySourceAgent, localSource.id, localFiles);
+
   const importedById = new Map();
+  const importedAgentIds = new Set();
   for (const snapshot of snapshots) {
     const source = snapshot.source;
     const files = namespaceFileContributions(
-      Object.fromEntries(snapshot.contributions.map((contribution) => [
-        contribution.contributionId,
-        contribution,
-      ])),
+      Object.fromEntries(snapshot.contributions.map((contribution) => {
+        const aId = contributionAgentId(contribution);
+        if (aId !== OPENCLAW_AGENT_ID) importedAgentIds.add(aId);
+        return [
+          contribution.contributionId,
+          tagAgents ? { ...contribution, agent: aId } : contribution,
+        ];
+      })),
       source.id,
       source.label,
       { imported: true }
     );
     Object.assign(allFiles, files);
+    addFilesByAgentSlice(filesByAgent, filesBySourceAgent, source.id, files);
     importedById.set(source.id, {
       snapshot,
       files,
@@ -955,6 +1108,73 @@ export async function getStats(options = {}) {
     }));
   }
 
+  // 构建 agents[]（OpenClaw 永远排首位；其余仅包含本机已启用或导入快照中出现的 Agent）
+  const externalById = new Map(externalAgents.map((a) => [a.id, a]));
+  const activeAgentIds = new Set([OPENCLAW_AGENT_ID]);
+  for (const a of enabledExternal) activeAgentIds.add(a.id);
+  for (const aId of importedAgentIds) activeAgentIds.add(aId);
+  const orderedAgentIds = [
+    ...ALL_BUILTIN_AGENT_IDS.filter((id) => activeAgentIds.has(id)),
+    ...[...activeAgentIds].filter((id) => !ALL_BUILTIN_AGENT_IDS.includes(id)).sort(),
+  ];
+
+  const agents = orderedAgentIds.map((id) => {
+    if (id === OPENCLAW_AGENT_ID) {
+      const openclawSessions = Object.values(filesByAgent[id] || {}).filter((c) => c?.hasRecords).length;
+      return {
+        id,
+        label: getBuiltinAgentLabel(id),
+        kind: 'builtin',
+        enabled: true,
+        detected: true,
+        status: localResponse.cache?.state === 'stale' ? 'stale' : 'fresh',
+        sessionCount: openclawSessions,
+        lastScannedAt: localResponse.generatedAt || null,
+      };
+    }
+    const localExt = externalById.get(id);
+    const totalSessions = Object.values(filesByAgent[id] || {}).filter((c) => c?.hasRecords).length;
+    if (localExt && localExt.enabled) {
+      return {
+        id,
+        label: localExt.label,
+        kind: 'builtin',
+        enabled: true,
+        detected: localExt.detected,
+        status: localExt.status,
+        sessionCount: totalSessions,
+        lastScannedAt: localExt.lastScannedAt,
+      };
+    }
+    const cfgLabel = agentsConfig?.agents?.[id]?.label || getBuiltinAgentLabel(id);
+    return {
+      id,
+      label: cfgLabel,
+      kind: 'imported',
+      enabled: false,
+      detected: localExt?.detected ?? false,
+      status: 'fresh',
+      sessionCount: totalSessions,
+      lastScannedAt: null,
+    };
+  });
+
+  const statsByAgent = Object.create(null);
+  for (const agentInfo of agents) {
+    const agentFiles = filesByAgent[agentInfo.id];
+    statsByAgent[agentInfo.id] = agentFiles
+      ? statsForContributions(agentFiles, pricingConfig, tzOffsetMinutes)
+      : attachPricingMeta(buildEmptyStats(), pricingConfig);
+  }
+
+  const statsBySourceAgent = Object.create(null);
+  for (const [sourceId, agentMap] of Object.entries(filesBySourceAgent)) {
+    statsBySourceAgent[sourceId] = Object.create(null);
+    for (const [agentId, sliceFiles] of Object.entries(agentMap)) {
+      statsBySourceAgent[sourceId][agentId] = statsForContributions(sliceFiles, pricingConfig, tzOffsetMinutes);
+    }
+  }
+
   const combined = {
     ...statsForContributions(allFiles, pricingConfig, tzOffsetMinutes),
     // Preserve the existing local-cache generatedAt contract for callers that
@@ -962,6 +1182,9 @@ export async function getStats(options = {}) {
     // by source metadata and durable snapshot identity.
     generatedAt: localResponse.generatedAt,
   };
+  if (tagAgents) {
+    maybeAutoRematch(combined, pricingConfig);
+  }
   return {
     ...wrapStatsResponse(combined, {
       ...localResponse.cache,
@@ -970,6 +1193,7 @@ export async function getStats(options = {}) {
         pricingConfig,
         syncConfig,
         importedById,
+        externalAgents: enabledExternal,
       }),
     }),
     instance: {
@@ -979,6 +1203,9 @@ export async function getStats(options = {}) {
     },
     sources,
     statsBySource,
+    agents,
+    statsByAgent,
+    statsBySourceAgent,
   };
 }
 
@@ -1008,6 +1235,7 @@ export function resetStatsServiceForTests() {
   persistenceUnavailable = false;
   inflightAutoRematch = null;
   autoRematchFetchImpl = null;
+  resetAgentCacheForTests();
 }
 
 /**
@@ -1039,19 +1267,38 @@ export async function updatePricingConfig(config, { baseRevision } = {}) {
 }
 
 /**
- * 刷新统计缓存
- * @param {{ full?: boolean }} [options]
+ * 刷新统计缓存；agent 指定单个内置 Agent 时只刷新该来源。
+ * @param {{ full?: boolean, agent?: string|null }} [options]
  */
-export async function refreshStatsCache({ full = false } = {}) {
-  await runRefresh({ full });
+export async function refreshStatsCache({ full = false, agent = null } = {}) {
+  const targetAgent = typeof agent === 'string' && agent.trim() ? agent.trim() : null;
+  if (targetAgent && targetAgent !== OPENCLAW_AGENT_ID && !getCollector(targetAgent)) {
+    throw new Error(`未知 Agent: ${targetAgent}`);
+  }
+
+  if (!targetAgent || targetAgent === OPENCLAW_AGENT_ID) {
+    await runRefresh({ full });
+  }
+
+  const agentsConfig = await loadAgentsConfig();
+  if (targetAgent && targetAgent !== OPENCLAW_AGENT_ID) {
+    const collector = getCollector(targetAgent);
+    const cfg = agentsConfig.agents[targetAgent];
+    await getAgentContributions(collector, cfg, { forceFresh: true, full });
+    invalidateStatsCache();
+  } else if (!targetAgent) {
+    await collectLocalExternalAgents(agentsConfig, { forceFresh: true, full });
+  }
+
   const data = memory.stats;
-  if (!data) {
+  if (!data && (!targetAgent || targetAgent === OPENCLAW_AGENT_ID)) {
     throw new Error('刷新后无可用统计');
   }
   return {
     ok: true,
-    generatedAt: data.generatedAt,
-    pricingVersion: data.pricingVersion,
+    generatedAt: data?.generatedAt || new Date().toISOString(),
+    pricingVersion: data?.pricingVersion || '',
+    ...(targetAgent ? { agent: targetAgent } : {}),
     cache: {
       state: memory.cacheState,
       revision: memory.revision,
@@ -1062,26 +1309,96 @@ export async function refreshStatsCache({ full = false } = {}) {
 }
 
 /**
+ * 返回公开的本地 Agent 探测与配置视图（不含宿主机路径）。
+ */
+export async function getAgentsOverview({ scan = false } = {}) {
+  const config = await getPublicAgentsConfig();
+  const detections = detectAllExternalAgents(config);
+  let externalStats = null;
+  if (scan) {
+    externalStats = await collectLocalExternalAgents(config, { forceFresh: false });
+  }
+  const externalMap = externalStats ? new Map(externalStats.map((a) => [a.id, a])) : null;
+  const openclawSessionCount = Object.values(memory.files || {}).filter((c) => c?.hasRecords).length;
+  const agents = [
+    {
+      id: OPENCLAW_AGENT_ID,
+      label: getBuiltinAgentLabel(OPENCLAW_AGENT_ID),
+      builtin: true,
+      alwaysEnabled: true,
+      enabled: true,
+      detected: true,
+      status: memory.cacheState === 'stale' ? 'stale' : 'fresh',
+      sessionCount: openclawSessionCount,
+      lastScannedAt: memory.stats?.generatedAt || null,
+    },
+    ...listExternalCollectors().map((collector) => {
+      const cfg = config.agents[collector.id];
+      const detected = detections[collector.id]?.detected === true;
+      const enabled = isAgentEffectivelyEnabled(collector.id, config, detected);
+      const scanned = externalMap?.get(collector.id);
+      const cached = getCachedAgentMeta(collector.id);
+      return {
+        id: collector.id,
+        label: cfg.label,
+        builtin: true,
+        alwaysEnabled: false,
+        enabled: cfg.enabled,
+        effectivelyEnabled: enabled,
+        detected,
+        status: scanned?.status || (enabled ? 'fresh' : detected ? 'disabled' : 'missing'),
+        sessionCount: scanned ? scanned.sessionCount : cached.sessionCount,
+        lastScannedAt: scanned ? scanned.lastScannedAt : cached.lastScannedAt,
+        ...(cfg.options ? { options: { ...cfg.options } } : {}),
+      };
+    }),
+  ];
+  return {
+    version: config.version,
+    autoDetect: config.autoDetect,
+    syncIncludeExternalAgents: config.syncIncludeExternalAgents,
+    agents,
+  };
+}
+
+/**
  * Return the current local, pricing-independent per-file contributions.
  *
  * The sync transport calls this after a normal incremental refresh so the
  * exported wire snapshot is built from the same memory/disk cache used by
- * Web and MCP. No pricing result, manifest identity, or source path is
- * included in this narrow boundary.
+ * Web and MCP. When `syncIncludeExternalAgents` is enabled (default), enabled
+ * local external agents are merged into the outbound snapshot tagged with `agent`.
  */
 export async function getLocalContributionCache() {
-  await refreshStatsCache({ full: false });
+  await refreshStatsCache({ full: false, agent: OPENCLAW_AGENT_ID });
   if (memory.cacheState !== 'fresh') {
     throw new Error('local contribution cache is not fresh');
   }
   const diskCache = await readDiskCache();
   const useMemory = !!memory.stats || !!memory.sourceId;
-  const files = useMemory
-    ? memory.files
-    : (diskCache?.files || {});
+  const files = { ...(useMemory ? memory.files : (diskCache?.files || {})) };
+  let revision = memory.revision || diskCache?.revision || 0;
+
+  const agentsConfig = await loadAgentsConfig();
+  if (agentsConfig.syncIncludeExternalAgents !== false) {
+    const externalAgents = await collectLocalExternalAgents(agentsConfig, { forceFresh: true });
+    const enabledExternal = externalAgents.filter((a) => a.enabled);
+    for (const agentEntry of enabledExternal) {
+      Object.assign(files, agentEntry.files);
+    }
+    if (enabledExternal.length > 0) {
+      revision = createHash('sha256')
+        .update(JSON.stringify({
+          openclaw: revision,
+          agents: enabledExternal.map((a) => [a.id, a.revision]),
+        }))
+        .digest('hex');
+    }
+  }
+
   return {
-    files: { ...files },
-    revision: memory.revision || diskCache?.revision || 0,
+    files,
+    revision,
     generatedAt: memory.stats?.generatedAt || diskCache?.generatedAt || new Date().toISOString(),
     cacheState: memory.cacheState,
   };

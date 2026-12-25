@@ -116,3 +116,64 @@ describe('chart presentation helpers', () => {
     ])).toBe(`Total Input: ${Number.MAX_VALUE.toLocaleString()}`);
   });
 });
+
+describe('buildProviderChartLevel', () => {
+  const { buildProviderChartLevel } = chartHelpers;
+
+  it('filters zero-cost providers and sorts descending', () => {
+    const result = buildProviderChartLevel({
+      zero: { totalCost: 0 },
+      b: { totalCost: 2 },
+      a: { totalCost: 8 },
+    });
+    expect(result.empty).toBe(false);
+    expect(result.maxLevel).toBe(0);
+    expect(result.items.map((x) => [x.key, x.cost, x.levelShare])).toEqual([
+      ['a', 8, 80],
+      ['b', 2, 20],
+    ]);
+  });
+
+  it('shows up to topCount + 1 items directly without wrapping a single tail item into Other', () => {
+    const byProvider = Object.fromEntries(
+      Array.from({ length: 8 }, (_, i) => [`p${i + 1}`, { totalCost: 100 - i }])
+    );
+    const result = buildProviderChartLevel(byProvider, { level: 0, topCount: 7 });
+    expect(result.maxLevel).toBe(0);
+    expect(result.items).toHaveLength(8);
+    expect(result.items.some((x) => x.isOther)).toBe(false);
+  });
+
+  it('splits 18 providers into 3 drill-down levels with accurate level/global shares and breadcrumbs', () => {
+    // p1..p18 costs: 18..1 (sum = 171)
+    const byProvider = Object.fromEntries(
+      Array.from({ length: 18 }, (_, i) => [`p${i + 1}`, { totalCost: 18 - i }])
+    );
+    const l0 = buildProviderChartLevel(byProvider, { level: 0, topCount: 7 });
+    expect(l0.maxLevel).toBe(2);
+    expect(l0.items).toHaveLength(8);
+    expect(l0.items[7]).toMatchObject({ isOther: true, count: 11 });
+    expect(l0.breadcrumbs).toHaveLength(1);
+
+    const l1 = buildProviderChartLevel(byProvider, { level: 1, topCount: 7 });
+    expect(l1.level).toBe(1);
+    expect(l1.items).toHaveLength(8);
+    expect(l1.items[0].key).toBe('p8');
+    expect(l1.items[7]).toMatchObject({ isOther: true, count: 4 });
+    expect(l1.items[0].globalShare).toBeCloseTo((11 / 171) * 100, 5);
+    expect(l1.items[0].levelShare).toBeCloseTo((11 / 66) * 100, 5);
+    expect(l1.breadcrumbs.map((b) => b.count)).toEqual([18, 11]);
+
+    const l2 = buildProviderChartLevel(byProvider, { level: 99, topCount: 7 }); // clamped
+    expect(l2.level).toBe(2);
+    expect(l2.items.map((x) => x.key)).toEqual(['p15', 'p16', 'p17', 'p18']);
+    expect(l2.items.some((x) => x.isOther)).toBe(false);
+    expect(l2.breadcrumbs.map((b) => b.count)).toEqual([18, 11, 4]);
+  });
+
+  it('returns empty state when all providers have zero cost', () => {
+    const result = buildProviderChartLevel({ a: { totalCost: 0 }, b: { totalCost: 0 } });
+    expect(result.empty).toBe(true);
+    expect(result.items).toEqual([]);
+  });
+});

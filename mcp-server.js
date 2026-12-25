@@ -1,6 +1,5 @@
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { Server } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import {
   getStats,
   getPricingConfig,
@@ -27,39 +26,62 @@ export function createMcpServer() {
     }
   );
 
+  const selectAgentData = (data, agentId) => {
+    if (!agentId || agentId === 'all') return data;
+    if (data.statsByAgent && Object.hasOwn(data.statsByAgent, agentId)) {
+      return data.statsByAgent[agentId];
+    }
+    return null;
+  };
+
   const listToolsHandler = async () => ({
     tools: [
       {
-        name: "get_total_usage",
-        description: "获取 OpenClaw 总体 Token 用量与费用汇总 / Get overall OpenClaw token usage and cost summary.",
+        name: "list_agent_sources",
+        description: "列出当前已纳入统计的 Agent 来源及状态（OpenClaw / Codex / Antigravity / Claude Code / dsh / Kimi Code 等） / List active agent sources and their status (OpenClaw, Codex, Antigravity, Claude Code, dsh, Kimi Code, etc.).",
         inputSchema: {
           type: "object",
           properties: {},
+        },
+      },
+      {
+        name: "get_total_usage",
+        description: "获取总体 Token 用量与费用汇总，可按 agent 筛选 / Get overall token usage and cost summary, optionally filtered by agent.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            agent: { type: "string", description: "Optional agent ID filter (e.g. openclaw, codex, antigravity, claude-code, dsh, kimi-code)" },
+          },
         },
       },
       {
         name: "get_usage_by_provider",
-        description: "按 LLM 提供商查看用量与费用明细 / Get usage and cost breakdown by LLM provider (e.g. openai, anthropic, minimax).",
+        description: "按 LLM 提供商查看用量与费用明细，可按 agent 筛选 / Get usage and cost breakdown by LLM provider, optionally filtered by agent.",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: {
+            agent: { type: "string", description: "Optional agent ID filter (e.g. openclaw, codex, antigravity, claude-code, dsh, kimi-code)" },
+          },
         },
       },
       {
         name: "get_usage_by_model",
-        description: "按具体模型查看用量与费用明细 / Get usage and cost breakdown by specific models.",
+        description: "按具体模型查看用量与费用明细，可按 agent 筛选 / Get usage and cost breakdown by specific models, optionally filtered by agent.",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: {
+            agent: { type: "string", description: "Optional agent ID filter (e.g. openclaw, codex, antigravity, claude-code, dsh, kimi-code)" },
+          },
         },
       },
       {
         name: "list_recent_sessions",
-        description: "列出最近会话及其用量统计 / List the most recent sessions with usage statistics.",
+        description: "列出最近会话及其用量统计，可按 agent 筛选 / List the most recent sessions with usage statistics, optionally filtered by agent.",
         inputSchema: {
           type: "object",
           properties: {
             limit: { type: "number", description: "Number of sessions to return", default: 10 },
+            agent: { type: "string", description: "Optional agent ID filter (e.g. openclaw, codex, antigravity, claude-code, dsh, kimi-code)" },
           },
         },
       },
@@ -102,7 +124,7 @@ export function createMcpServer() {
       },
       {
         name: "refresh_stats_cache",
-        description: "主动刷新统计缓存；默认增量检查并只解析变化会话 / Refresh stats cache; default incremental (changed sessions only), use full:true for full rebuild.",
+        description: "主动刷新统计缓存；默认增量检查并只解析变化会话，可选 agent 指定单个来源 / Refresh stats cache; default incremental (changed sessions only), use full:true for full rebuild, optional agent targets one source.",
         inputSchema: {
           type: "object",
           properties: {
@@ -110,6 +132,10 @@ export function createMcpServer() {
               type: "boolean",
               description: "If true, ignore per-session cache and re-read all sessions",
               default: false,
+            },
+            agent: {
+              type: "string",
+              description: "Optional agent ID to refresh (e.g. openclaw, codex, antigravity, claude-code, dsh, kimi-code)",
             },
           },
         },
@@ -122,13 +148,32 @@ export function createMcpServer() {
 
     try {
       switch (name) {
-        case "get_total_usage": {
+        case "list_agent_sources": {
           const data = await getStats({ waitForRefresh: true });
           return {
             content: [
               {
                 type: "text",
-                text: JSON.stringify(data.summary, null, 2),
+                text: JSON.stringify(data.agents || [], null, 2),
+              },
+            ],
+          };
+        }
+
+        case "get_total_usage": {
+          const data = await getStats({ waitForRefresh: true });
+          const scoped = selectAgentData(data, args?.agent);
+          if (!scoped) {
+            return {
+              content: [{ type: "text", text: `Agent ${args.agent} not found.` }],
+              isError: true,
+            };
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(scoped.summary, null, 2),
               },
             ],
           };
@@ -136,11 +181,18 @@ export function createMcpServer() {
 
         case "get_usage_by_provider": {
           const data = await getStats({ waitForRefresh: true });
+          const scoped = selectAgentData(data, args?.agent);
+          if (!scoped) {
+            return {
+              content: [{ type: "text", text: `Agent ${args.agent} not found.` }],
+              isError: true,
+            };
+          }
           return {
             content: [
               {
                 type: "text",
-                text: JSON.stringify(data.byProvider, null, 2),
+                text: JSON.stringify(scoped.byProvider, null, 2),
               },
             ],
           };
@@ -148,7 +200,14 @@ export function createMcpServer() {
 
         case "get_usage_by_model": {
           const data = await getStats({ waitForRefresh: true });
-          const sortedModels = Object.values(data.byModel)
+          const scoped = selectAgentData(data, args?.agent);
+          if (!scoped) {
+            return {
+              content: [{ type: "text", text: `Agent ${args.agent} not found.` }],
+              isError: true,
+            };
+          }
+          const sortedModels = Object.values(scoped.byModel)
             .sort((a, b) => b.totalTokens - a.totalTokens);
           return {
             content: [
@@ -162,9 +221,17 @@ export function createMcpServer() {
 
         case "list_recent_sessions": {
           const data = await getStats({ waitForRefresh: true });
+          const scoped = selectAgentData(data, args?.agent);
+          if (!scoped) {
+            return {
+              content: [{ type: "text", text: `Agent ${args.agent} not found.` }],
+              isError: true,
+            };
+          }
           const limit = args?.limit || 10;
-          const recent = data.sessions.slice(0, limit).map(s => ({
+          const recent = scoped.sessions.slice(0, limit).map(s => ({
             id: s.id,
+            ...(s.agent ? { agent: s.agent } : {}),
             status: s.status,
             providers: s.providers,
             models: s.models,
@@ -256,7 +323,10 @@ export function createMcpServer() {
           }
         }
         case "refresh_stats_cache": {
-          const result = await refreshStatsCache({ full: args?.full === true });
+          const result = await refreshStatsCache({
+            full: args?.full === true,
+            agent: typeof args?.agent === "string" ? args.agent : null,
+          });
           return {
             content: [
               {
@@ -278,17 +348,18 @@ export function createMcpServer() {
     }
   };
 
-  server.setRequestHandler(ListToolsRequestSchema, listToolsHandler);
-  server.setRequestHandler(CallToolRequestSchema, callToolHandler);
+  server.setRequestHandler("tools/list", listToolsHandler);
+  server.setRequestHandler("tools/call", callToolHandler);
 
   server.__handlers = { listTools: listToolsHandler, callTool: callToolHandler };
   return server;
 }
 
 async function main() {
-  const server = createMcpServer();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  serveStdio(createMcpServer, {
+    legacy: "serve",
+    onerror: (error) => console.error("MCP transport error:", error.message),
+  });
   console.error("OpenClaw Usage MCP server running on stdio");
 }
 

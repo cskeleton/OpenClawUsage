@@ -19,7 +19,9 @@ import {
   updatePricingConfig,
   refreshStatsCache,
   invalidateStatsCache,
+  getAgentsOverview,
 } from './stats-service.js';
+import { updateAgentsSettings } from './agents-config.js';
 import {
   getPublicSyncConfig,
   updateSyncSettings,
@@ -306,13 +308,42 @@ export function createApp({ staticDir } = {}) {
     }
   });
 
+  app.get('/api/agents', async (req, res) => {
+    try {
+      res.json(await getAgentsOverview({ scan: req.query.scan === '1' || req.query.scan === 'true' }));
+    } catch (err) {
+      res.status(500).json({ code: 'AGENTS_UNAVAILABLE', error: 'Agent configuration unavailable' });
+    }
+  });
+
+  app.put('/api/agents/settings', async (req, res) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return res.status(400).json({ code: 'AGENTS_CONFIG_INVALID', error: 'Invalid agent settings' });
+      }
+      await updateAgentsSettings(body);
+      invalidateStatsCache();
+      res.json(await getAgentsOverview({ scan: false }));
+    } catch (err) {
+      const isValidation = err?.code === 'AGENTS_CONFIG_INVALID';
+      res.status(isValidation ? 400 : 500).json({
+        code: isValidation ? 'AGENTS_CONFIG_INVALID' : 'AGENTS_UNAVAILABLE',
+        error: isValidation ? err.message : 'Unable to save agent settings',
+      });
+    }
+  });
+
   app.get('/api/refresh', async (req, res) => {
     try {
       const full = req.query.full === '1' || req.query.full === 'true';
-      const result = await refreshStatsCache({ full });
+      const agent = typeof req.query.agent === 'string' && req.query.agent.trim()
+        ? req.query.agent.trim()
+        : null;
+      const result = await refreshStatsCache({ full, agent });
       res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      res.status(400).json({ error: err.message });
     }
   });
 

@@ -27,6 +27,10 @@ import {
   receiveSync,
   getSyncStatus,
 } from '../sync-service.js';
+import {
+  getAgentsOverview,
+  refreshStatsCache,
+} from '../stats-service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -52,6 +56,8 @@ Commands:
   sync [targetId]    Push one sanitized snapshot to an allowlisted target
   receive-sync       Receive one sanitized snapshot from stdin
   sync-status        Print the last sync attempt/success/failure as JSON
+  agents [--json]    List built-in local agents, detection, and indexed session counts
+  refresh [--agent <id>] [--full]  Refresh statistics cache (all or one agent)
   help               Show this help
 
 Environment:
@@ -972,6 +978,37 @@ export async function cmdSyncStatus({ statusFn = getSyncStatus, print = (line) =
   }
 }
 
+/** List built-in local agents, detection status, and indexed session counts. */
+export async function cmdAgents({ json = false, overviewFn = () => getAgentsOverview({ scan: true }), print = (line) => console.log(line) } = {}) {
+  try {
+    const result = await overviewFn();
+    if (json) {
+      print(JSON.stringify(result, null, 2));
+      return 0;
+    }
+    print(`autoDetect: ${result.autoDetect} | syncIncludeExternalAgents: ${result.syncIncludeExternalAgents}`);
+    for (const a of result.agents || []) {
+      print(`  ${a.id.padEnd(13)} ${String(a.label).padEnd(14)} detected=${String(a.detected).padEnd(5)} enabled=${String(a.effectivelyEnabled ?? a.enabled).padEnd(5)} status=${String(a.status).padEnd(8)} sessions=${a.sessionCount}`);
+    }
+    return 0;
+  } catch (error) {
+    print(JSON.stringify(safeCliFailure(error, 'agents command failed')));
+    return 1;
+  }
+}
+
+/** Refresh statistics cache for all agents or one named agent. */
+export async function cmdRefresh({ agent = null, full = false, refreshFn = refreshStatsCache, print = (line) => console.log(line) } = {}) {
+  try {
+    const result = await refreshFn({ agent, full });
+    print(JSON.stringify(result));
+    return 0;
+  } catch (error) {
+    print(JSON.stringify(safeCliFailure(error, 'refresh failed')));
+    return 1;
+  }
+}
+
 export function cmdHelp() {
   const paths = getLauncherPaths();
   process.stdout.write(MARKER_HELP);
@@ -1055,6 +1092,32 @@ export async function main(argv = process.argv.slice(2)) {
       return 1;
     }
     return cmdSyncStatus();
+  }
+
+  if (cmd === 'agents') {
+    const json = rest.includes('--json');
+    const unknown = rest.filter((a) => a !== '--json');
+    if (unknown.length) {
+      console.error(`Unknown option(s): ${unknown.join(' ')}`);
+      process.stdout.write(MARKER_HELP);
+      return 1;
+    }
+    return cmdAgents({ json });
+  }
+
+  if (cmd === 'refresh') {
+    let full = false;
+    let agent = null;
+    for (let i = 0; i < rest.length; i += 1) {
+      if (rest[i] === '--full') full = true;
+      else if (rest[i] === '--agent' && i + 1 < rest.length) agent = rest[++i];
+      else {
+        console.error(`Unknown option: ${rest[i]}`);
+        process.stdout.write(MARKER_HELP);
+        return 1;
+      }
+    }
+    return cmdRefresh({ agent, full });
   }
 
   console.error(`Unknown command: ${cmd}`);
